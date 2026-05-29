@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 func main() {
@@ -62,7 +66,14 @@ func main() {
 	fmt.Println("Translated subtitle:", enSRT)
 }
 
-func downloadWithSubs(url, outDir, cookiesFromBrowser, cookiesFile, subLangs string) (string, error) {
+func downloadWithSubs(videoURL, outDir, cookiesFromBrowser, cookiesFile, subLangs string) (string, error) {
+	if id := extractYouTubeID(videoURL); id != "" {
+		if existing := findExistingVideoByID(outDir, id); existing != "" {
+			fmt.Println("Video already exists locally, skipping download:", existing)
+			return existing, nil
+		}
+	}
+
 	tpl := filepath.Join(outDir, "%(title).200B [%(id)s]", "%(title).200B [%(id)s].%(ext)s")
 	if strings.TrimSpace(subLangs) == "" {
 		subLangs = "en.*,en"
@@ -81,7 +92,7 @@ func downloadWithSubs(url, outDir, cookiesFromBrowser, cookiesFile, subLangs str
 	if strings.TrimSpace(cookiesFile) != "" {
 		args = append(args, "--cookies", cookiesFile)
 	}
-	args = append(args, url)
+	args = append(args, videoURL)
 	cmd := exec.Command("yt-dlp", args...)
 	var out bytes.Buffer
 	var stderr bytes.Buffer
@@ -97,7 +108,7 @@ func downloadWithSubs(url, outDir, cookiesFromBrowser, cookiesFile, subLangs str
 		if strings.TrimSpace(cookiesFile) != "" {
 			fallbackArgs = append(fallbackArgs, "--cookies", cookiesFile)
 		}
-		fallbackArgs = append(fallbackArgs, url)
+		fallbackArgs = append(fallbackArgs, videoURL)
 		fallback := exec.Command("yt-dlp", fallbackArgs...)
 		var fbOut bytes.Buffer
 		var fbErr bytes.Buffer
@@ -160,6 +171,7 @@ func transcribe(videoPath, outDir, model string) (string, error) {
 		return "", fmt.Errorf("ffmpeg failed: %w\n%s", err, string(out))
 	}
 
+	totalSeconds := probeAudioDurationSeconds(audioPath)
 	generated := filepath.Join(outDir, strings.TrimSuffix(filepath.Base(audioPath), filepath.Ext(audioPath))+".srt")
 
 	py := `
@@ -174,6 +186,8 @@ segments, info = model.transcribe(input_audio)
 with open(out_srt, "w", encoding="utf-8") as f:
     idx = 1
     for seg in segments:
+        print(f"PROGRESS:{seg.end}", flush=True)
+
         def ts(t):
             h = int(t // 3600)
             m = int((t % 3600) // 60)
@@ -188,14 +202,72 @@ with open(out_srt, "w", encoding="utf-8") as f:
 `
 
 	wh := exec.Command("python3", "-c", py, audioPath, model, generated)
-	if out, err := wh.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("faster-whisper failed: %w\n%s", err, string(out))
+	stdout, err := wh.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("failed to capture faster-whisper stdout: %w", err)
+	}
+	var stderr bytes.Buffer
+	wh.Stderr = &stderr
+
+	if err := wh.Start(); err != nil {
+		return "", fmt.Errorf("failed to start faster-whisper: %w", err)
+	}
+
+	start := time.Now()
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "PROGRESS:") {
+			v := strings.TrimPrefix(line, "PROGRESS:")
+			processed, _ := strconv.ParseFloat(v, 64)
+			elapsed := time.Since(start)
+			if totalSeconds > 0 && processed > 0 {
+				pct := (processed / totalSeconds) * 100
+				if pct > 100 {
+					pct = 100
+				}
+				rate := processed / elapsed.Seconds()
+				etaSec := 0.0
+				if rate > 0 {
+					etaSec = (totalSeconds - processed) / rate
+					if etaSec < 0 {
+						etaSec = 0
+					}
+				}
+				eta := time.Duration(etaSec * float64(time.Second))
+				fmt.Printf("\rTranscribing... %5.1f%% | elapsed %s | eta %s", pct, elapsed.Round(time.Second), eta.Round(time.Second))
+			} else {
+				fmt.Printf("\rTranscribing... elapsed %s", elapsed.Round(time.Second))
+			}
+		}
+	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		return "", fmt.Errorf("failed reading faster-whisper output: %w", scanErr)
+	}
+
+	err = wh.Wait()
+	fmt.Print("\rTranscribing... done                                        \n")
+	if err != nil {
+		return "", fmt.Errorf("faster-whisper failed: %w\n%s", err, stderr.String())
 	}
 
 	if !fileExists(generated) {
 		return "", errors.New("faster-whisper completed but srt not found")
 	}
 	return generated, nil
+}
+
+func probeAudioDurationSeconds(audioPath string) float64 {
+	cmd := exec.Command("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audioPath)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
 }
 
 func translateSRTWithPython(sourceSRT, destSRT, targetLang string) error {
@@ -229,6 +301,44 @@ with open(dst, 'w', encoding='utf-8') as f:
 		return fmt.Errorf("deep-translator step failed: %w\n%s", err, string(out))
 	}
 	return nil
+}
+
+func extractYouTubeID(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if strings.Contains(u.Host, "youtu.be") {
+		id := strings.Trim(strings.TrimSpace(u.Path), "/")
+		if id != "" {
+			return id
+		}
+	}
+	qID := strings.TrimSpace(u.Query().Get("v"))
+	if qID != "" {
+		return qID
+	}
+	return ""
+}
+
+func findExistingVideoByID(outDir, id string) string {
+	var found string
+	_ = filepath.WalkDir(outDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(d.Name())
+		if strings.Contains(name, "["+strings.ToLower(id)+"]") {
+			ext := strings.ToLower(filepath.Ext(name))
+			switch ext {
+			case ".mp4", ".mkv", ".webm", ".mov", ".m4v":
+				found = path
+				return filepath.SkipDir
+			}
+		}
+		return nil
+	})
+	return found
 }
 
 func fileExists(path string) bool {
