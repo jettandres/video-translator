@@ -1,0 +1,4 @@
+video-translator
+output/
+.venv/
+*.wav
