@@ -19,7 +19,8 @@ import (
 
 func main() {
 	url := flag.String("url", "", "YouTube URL")
-	to := flag.String("to", "en", "Target subtitle language")
+	from := flag.String("from", "", "Source subtitle language (e.g. zh-TW, auto). Empty = interactive picker")
+	to := flag.String("to", "", "Target subtitle language (e.g. en). Empty = interactive picker")
 	outDir := flag.String("out", "output", "Output directory")
 	model := flag.String("whisper-model", "small", "faster-whisper model for transcription")
 	cookiesFromBrowser := flag.String("cookies-from-browser", "", "yt-dlp browser name for cookies (e.g. firefox, chrome)")
@@ -30,6 +31,13 @@ func main() {
 	if strings.TrimSpace(*url) == "" {
 		fmt.Fprintln(os.Stderr, "error: -url is required")
 		os.Exit(1)
+	}
+
+	if strings.TrimSpace(*from) == "" {
+		*from = pickLanguage("Pick source language", "auto")
+	}
+	if strings.TrimSpace(*to) == "" {
+		*to = pickLanguage("Pick target language", "en")
 	}
 
 	if err := os.MkdirAll(*outDir, 0o755); err != nil {
@@ -60,7 +68,7 @@ func main() {
 
 	sourceBase := strings.TrimSuffix(filepath.Base(sourceSRT), filepath.Ext(sourceSRT))
 	enSRT := filepath.Join(subtitlesDir, sourceBase+"."+*to+".srt")
-	if err := translateSRTWithPython(sourceSRT, enSRT, *to); err != nil {
+	if err := translateSRTWithPython(sourceSRT, enSRT, *from, *to); err != nil {
 		fatal(err)
 	}
 	fmt.Println("Translated subtitle:", enSRT)
@@ -270,13 +278,13 @@ func probeAudioDurationSeconds(audioPath string) float64 {
 	return v
 }
 
-func translateSRTWithPython(sourceSRT, destSRT, targetLang string) error {
+func translateSRTWithPython(sourceSRT, destSRT, sourceLang, targetLang string) error {
 	py := `
 import sys
 from deep_translator import GoogleTranslator
 
-src, dst, tgt = sys.argv[1], sys.argv[2], sys.argv[3]
-translator = GoogleTranslator(source='auto', target=tgt)
+src, dst, src_lang, tgt = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+translator = GoogleTranslator(source=src_lang, target=tgt)
 
 with open(src, 'r', encoding='utf-8') as f:
     lines = f.read().splitlines()
@@ -296,11 +304,64 @@ for line in lines:
 with open(dst, 'w', encoding='utf-8') as f:
     f.write('\n'.join(out) + '\n')
 `
-	cmd := exec.Command("python3", "-c", py, sourceSRT, destSRT, targetLang)
+	cmd := exec.Command("python3", "-c", py, sourceSRT, destSRT, sourceLang, targetLang)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("deep-translator step failed: %w\n%s", err, string(out))
 	}
 	return nil
+}
+
+type languageOption struct {
+	Code string
+	Name string
+}
+
+var languageOptions = []languageOption{
+	{Code: "auto", Name: "Auto detect"},
+	{Code: "en", Name: "English"},
+	{Code: "id", Name: "Indonesian"},
+	{Code: "ms", Name: "Malay"},
+	{Code: "ja", Name: "Japanese"},
+	{Code: "ko", Name: "Korean"},
+	{Code: "zh-CN", Name: "Chinese (Simplified)"},
+	{Code: "zh-TW", Name: "Chinese (Traditional)"},
+	{Code: "es", Name: "Spanish"},
+	{Code: "fr", Name: "French"},
+	{Code: "de", Name: "German"},
+}
+
+func pickLanguage(title, defaultCode string) string {
+	fmt.Println(title + ":")
+	for i, l := range languageOptions {
+		fmt.Printf("  %d) %s (%s)\n", i+1, l.Name, l.Code)
+	}
+	fmt.Printf("  0) Custom language code\n")
+	fmt.Printf("Enter choice (default %s): ", defaultCode)
+
+	reader := bufio.NewReader(os.Stdin)
+	input, _ := reader.ReadString('\n')
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return defaultCode
+	}
+
+	idx, err := strconv.Atoi(input)
+	if err == nil {
+		if idx == 0 {
+			fmt.Print("Enter custom language code: ")
+			c, _ := reader.ReadString('\n')
+			c = strings.TrimSpace(c)
+			if c != "" {
+				return c
+			}
+			return defaultCode
+		}
+		if idx > 0 && idx <= len(languageOptions) {
+			return languageOptions[idx-1].Code
+		}
+	}
+
+	return input
 }
 
 func extractYouTubeID(raw string) string {
